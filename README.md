@@ -1,2 +1,2 @@
 # froosh
-froosh is a router/app framework for deno
+froosh is a e-commerce api written in rust
