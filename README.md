@@ -1,2 +1,2 @@
 # froosh
-froosh is a e-commerce api written in rust
+froosh - sbom ingestion service 
