@@ -1,16 +1,18 @@
-use std::sync::Arc;
-
 use axum::{
-    extract::{Multipart, State},
+    extract::{Multipart, Path, State},
     http::StatusCode,
-    routing::post,
+    routing::{get, post},
     Router,
 };
+use bytes::Bytes;
+use libsql::{Builder, Database, EncryptionConfig};
+use std::sync::Arc;
 use tokio::task;
 
 #[derive(Clone)]
 struct AppState {
     sender: flume::Sender<SbomTask>,
+    db: Arc<Database>,
 }
 
 struct SbomTask {
@@ -22,12 +24,27 @@ struct SbomTask {
 async fn main() {
     let (tx, rx) = flume::unbounded::<SbomTask>();
 
-    let state = Arc::new(AppState { sender: tx.clone() });
+    let encryption_config = EncryptionConfig {
+        cipher: libsql::Cipher::Aes256Cbc,
+        encryption_key: Bytes::from("your_secure_encryption_key_here"),
+    };
+
+    let db = Builder::new_local("local.db")
+        .encryption_config(encryption_config)
+        .build()
+        .await
+        .unwrap();
+
+    let state = Arc::new(AppState {
+        sender: tx.clone(),
+        db: Arc::new(db),
+    });
 
     tokio::spawn(worker(rx));
 
     let app = Router::new()
         .route("/upload", post(upload_sbom))
+        .route("/tasks/:id", get(task))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
@@ -35,6 +52,15 @@ async fn main() {
         .unwrap();
 
     axum::serve(listener, app).await.unwrap();
+}
+
+async fn task(
+    Path(_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _conn = state.db.connect().unwrap();
+
+    Ok(StatusCode::OK)
 }
 
 async fn upload_sbom(
