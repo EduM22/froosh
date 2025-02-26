@@ -4,9 +4,8 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use bytes::Bytes;
-use libsql::{Builder, Database, EncryptionConfig};
-use std::sync::Arc;
+use libsql::{Builder, Database};
+use std::{fs::File, io::Write, sync::Arc};
 use tokio::task;
 
 #[derive(Clone)]
@@ -24,13 +23,7 @@ struct SbomTask {
 async fn main() {
     let (tx, rx) = flume::unbounded::<SbomTask>();
 
-    let encryption_config = EncryptionConfig {
-        cipher: libsql::Cipher::Aes256Cbc,
-        encryption_key: Bytes::from("your_secure_encryption_key_here"),
-    };
-
     let db = Builder::new_local("local.db")
-        .encryption_config(encryption_config)
         .build()
         .await
         .unwrap();
@@ -44,10 +37,10 @@ async fn main() {
 
     let app = Router::new()
         .route("/upload", post(upload_sbom))
-        .route("/tasks/:id", get(task))
+        .route("/tasks/{id}", get(task))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
         .await
         .unwrap();
 
@@ -96,16 +89,19 @@ async fn worker(receiver: flume::Receiver<SbomTask>) {
     while let Ok(task) = receiver.recv_async().await {
         println!("📥 Received file: {}", task.filename);
         println!("🔄 Processing file: {}", task.filename);
+        let _id = format!("{}-sbom.json", task.filename);
         task::spawn_blocking(move || {
-            let content = String::from_utf8_lossy(&task.data);
-            let sbom_format = if content.contains("bomFormat") {
-                "CycloneDX"
-            } else if content.contains("spdxVersion") {
-                "SPDX"
-            } else {
-                "Unknown"
-            };
-            println!("✅ {} is a {} SBOM", task.filename, sbom_format)
+            let mut file = File::create("test.json").expect("Failed to create file");
+            file.write_all(&task.data).expect("Failed to write data");
+
+            let output = std::process::Command::new("grype")
+                .args(["sbom:test.json", "-o", "json"])
+                .output()
+                .expect("Failed to execute command");
+
+            println!("Status: {}", output.status);
+            println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
+            println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
         })
         .await
         .expect("Worker task failed");

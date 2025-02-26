@@ -465,7 +465,6 @@ name = "froosh"
 version = "0.1.0"
 dependencies = [
  "axum 0.8.1",
- "bytes",
  "flume",
  "libsql",
  "tokio",
