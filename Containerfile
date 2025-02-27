@@ -6,4 +6,4 @@ COPY Cargo.* froosh/
 WORKDIR /home/froosh/
 RUN cargo build --release
 EXPOSE 3000
-ENTRYPOINT [ "target/release/froosh" ]
+ENTRYPOINT [ "target/release/froosh", "run", "-p", "3000", "-g" ]
