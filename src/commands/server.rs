@@ -1,14 +1,17 @@
 use axum::{
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Router,
 };
 use clap::Args;
 use libsql::Database;
+use serde::Deserialize;
 use std::fs;
 use std::{fs::File, io::Write, sync::Arc};
 use tokio::task;
+use tokio::fs::create_dir_all;
+use std::path::Path as StdPath;
 
 #[derive(Args, Debug)]
 /// Starts the server
@@ -19,6 +22,9 @@ pub struct RunCmd {
     /// listen globally
     #[arg(short, long, default_value_t = false)]
     global: bool,
+    /// sbom save location
+    #[arg(short, long)]
+    save_location: Option<String>,
 }
 
 #[derive(Clone)]
@@ -28,8 +34,15 @@ struct AppState {
 }
 
 struct SbomTask {
+    production: bool,
     filename: String,
     data: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct UploadParams {
+    #[serde(default)]
+    prod: Option<bool>,
 }
 
 impl RunCmd {
@@ -41,7 +54,11 @@ impl RunCmd {
             db: Arc::new(db),
         });
 
-        tokio::spawn(worker(rx));
+        let sboms_location = self.save_location.unwrap_or_else(|| { "/sboms".to_string() });
+
+        let _ = ensure_path_exists(&sboms_location).await;
+
+        tokio::spawn(worker(rx, sboms_location));
 
         let app = Router::new()
             .route("/upload", post(upload_sbom))
@@ -74,6 +91,7 @@ async fn task(
 }
 
 async fn upload_sbom(
+    Query(params): Query<UploadParams>,
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -88,7 +106,7 @@ async fn upload_sbom(
             let data = file.to_vec();
             state
                 .sender
-                .send_async(SbomTask { filename, data })
+                .send_async(SbomTask { production: params.prod.unwrap_or(false), filename, data })
                 .await
                 .map_err(|_| {
                     (
@@ -102,17 +120,20 @@ async fn upload_sbom(
     Err((StatusCode::BAD_REQUEST, "No file uploaded".to_string()))
 }
 
-async fn worker(receiver: flume::Receiver<SbomTask>) {
+async fn worker(receiver: flume::Receiver<SbomTask>, save_location: String) {
     while let Ok(task) = receiver.recv_async().await {
         println!("📥 Received file: {}", task.filename);
         println!("🔄 Processing file: {}", task.filename);
-        let file_name = format!("/sboms/{}-sbom.json", task.filename);
+        let prod_save_location = save_location.clone();
+        let filename = format!("{}/{}-sbom.json", save_location, task.filename);
         task::spawn_blocking(move || {
-            let mut file = File::create(&file_name).expect("Failed to create file");
+            let mut file = File::create(&filename).expect("Failed to create file");
             file.write_all(&task.data).expect("Failed to write data");
 
+            let sbom_arg = format!("sbom:{}", filename);
+
             let output = std::process::Command::new("grype")
-                .args(["sbom:test.json", "-o", "json"])
+                .args([sbom_arg.as_str(), "-o", "json"])
                 .output()
                 .expect("Failed to execute command");
 
@@ -123,13 +144,32 @@ async fn worker(receiver: flume::Receiver<SbomTask>) {
             //println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
             //println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
 
-            let delete_task = fs::remove_file(file_name);
-            if delete_task.is_err() {
-                let error = delete_task.err().unwrap();
-                println!("Error deleting file: {}", error);
+            if task.production {
+                println!("Renaming file");
+                let prod_filename = format!("{}/{}-prod-sbom.json", prod_save_location, task.filename);
+                let rename_taks = fs::rename(filename, prod_filename);
+                if rename_taks.is_err() {
+                    let error = rename_taks.err().unwrap();
+                    println!("Error renaming file: {}", error);
+                }
+            } else {
+                println!("Deleting file");
+                let delete_task = fs::remove_file(filename);
+                if delete_task.is_err() {
+                    let error = delete_task.err().unwrap();
+                    println!("Error deleting file: {}", error);
+                }
             }
         })
         .await
         .expect("Worker task failed");
     }
+}
+
+async fn ensure_path_exists(path: &str) -> std::io::Result<()> {
+    let path = StdPath::new(path);
+    if !path.exists() {
+        create_dir_all(path).await?;
+    }
+    Ok(())
 }
