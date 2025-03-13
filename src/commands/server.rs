@@ -6,7 +6,7 @@ use axum::{
 };
 use clap::Args;
 use libsql::Database;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::fs;
 use std::{fs::File, io::Write, sync::Arc};
 use tokio::task;
@@ -39,9 +39,22 @@ struct SbomTask {
     data: Vec<u8>,
 }
 
+fn deserialize_prod<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt.as_deref() {
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some("") | None => Ok(Some(true)),
+        _ => Ok(Some(false)),
+    }
+}
+
 #[derive(Deserialize)]
 struct UploadParams {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_prod")]
     prod: Option<bool>,
 }
 
@@ -133,7 +146,7 @@ async fn worker(receiver: flume::Receiver<SbomTask>, save_location: String) {
             let sbom_arg = format!("sbom:{}", filename);
 
             let output = std::process::Command::new("grype")
-                .args([sbom_arg.as_str(), "-o", "json"])
+                .args([sbom_arg.as_str(), "-o", "cyclonedx-json"])
                 .output()
                 .expect("Failed to execute command");
 
@@ -141,8 +154,8 @@ async fn worker(receiver: flume::Receiver<SbomTask>, save_location: String) {
 
             //TODO: upload res to db
             //Upload sbom to storage if it is supported.
-            //println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
-            //println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
+            println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
+            println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
 
             if task.production {
                 println!("Renaming file");
