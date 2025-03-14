@@ -31,5 +31,9 @@ async fn main() {
 async fn init_db_tables(db: &Database) {
     let conn = db.connect().unwrap();
 
-    let _ = conn.execute("SELECT 1", ()).await;
+    conn.execute("CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        public_id TEXT UNIQUE NOT NULL,
+        data TEXT NOT NULL
+    );", ()).await.unwrap();
 }

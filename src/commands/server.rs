@@ -1,17 +1,14 @@
 use axum::{
-    extract::{Multipart, Path, Query, State},
-    http::StatusCode,
-    routing::{get, post},
-    Router,
+    extract::{Multipart, Path, Query, State}, http::{HeaderMap, HeaderValue, StatusCode}, response::IntoResponse, routing::{get, post}, Router
 };
 use clap::Args;
 use libsql::Database;
 use serde::{Deserialize, Deserializer};
-use std::fs;
-use std::{fs::File, io::Write, sync::Arc};
+use std::{fs, fs::File, io::Write, sync::Arc};
 use tokio::task;
 use tokio::fs::create_dir_all;
 use std::path::Path as StdPath;
+use nanoid::nanoid;
 
 #[derive(Args, Debug)]
 /// Starts the server
@@ -62,16 +59,21 @@ impl RunCmd {
     pub async fn run(self, db: Database) {
         let (tx, rx) = flume::unbounded::<SbomTask>();
 
+        let db = Arc::new(db);
+
+        let server_db = Arc::clone(&db);
+        let worker_db = Arc::clone(&db);
+
         let state = Arc::new(AppState {
             sender: tx.clone(),
-            db: Arc::new(db),
+            db: server_db,
         });
 
         let sboms_location = self.save_location.unwrap_or_else(|| { "/sboms".to_string() });
 
         let _ = ensure_path_exists(&sboms_location).await;
 
-        tokio::spawn(worker(rx, sboms_location));
+        tokio::spawn(worker(rx, worker_db, sboms_location));
 
         let app = Router::new()
             .route("/upload", post(upload_sbom))
@@ -107,75 +109,103 @@ async fn upload_sbom(
     Query(params): Query<UploadParams>,
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> impl IntoResponse {
     while let Some(field) = multipart.next_field().await.unwrap() {
         if field.name().unwrap() != "sbom" {
             continue;
         }
 
         let filename = field.file_name().map(|s| s.to_string());
-        if let Some(filename) = filename {
+        if let Some(_filename) = filename {
             let file = field.bytes().await.unwrap().clone();
             let data = file.to_vec();
+
+            let alphabet: [char; 62] = [
+                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+                'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z'
+            ];
+
+            let id = nanoid!(18, &alphabet);
+
             state
                 .sender
-                .send_async(SbomTask { production: params.prod.unwrap_or(false), filename, data })
+                .send_async(SbomTask { production: params.prod.unwrap_or(false), filename: id.clone(), data })
                 .await
                 .map_err(|_| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to queue file".to_string(),
                     )
-                })?;
-            return Ok(StatusCode::ACCEPTED);
+                }).unwrap();
+
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Froosh-Task-Id", HeaderValue::from_str(&id).unwrap());
+
+            return (StatusCode::ACCEPTED, headers).into_response();
         }
     }
-    Err((StatusCode::BAD_REQUEST, "No file uploaded".to_string()))
+
+    (StatusCode::BAD_REQUEST, "No file uploaded").into_response()
 }
 
-async fn worker(receiver: flume::Receiver<SbomTask>, save_location: String) {
+async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_location: String) {
     while let Ok(task) = receiver.recv_async().await {
         println!("📥 Received file: {}", task.filename);
         println!("🔄 Processing file: {}", task.filename);
         let prod_save_location = save_location.clone();
         let filename = format!("{}/{}-sbom.json", save_location, task.filename);
-        task::spawn_blocking(move || {
+        let filename_for_move = filename.clone();
+
+        let processing_result = task::spawn_blocking(move || {
             let mut file = File::create(&filename).expect("Failed to create file");
             file.write_all(&task.data).expect("Failed to write data");
 
-            let sbom_arg = format!("sbom:{}", filename);
-
+            let sbom_arg = format!("sbom:{}", &filename);
             let output = std::process::Command::new("grype")
                 .args([sbom_arg.as_str(), "-o", "cyclonedx-json"])
                 .output()
                 .expect("Failed to execute command");
 
-            println!("Status: {}", output.status);
-
-            //TODO: upload res to db
-            //Upload sbom to storage if it is supported.
-            println!("Stdout: {}", String::from_utf8_lossy(&output.stdout));
-            println!("Stderr: {}", String::from_utf8_lossy(&output.stderr));
-
-            if task.production {
-                println!("Renaming file");
-                let prod_filename = format!("{}/{}-prod-sbom.json", prod_save_location, task.filename);
-                let rename_taks = fs::rename(filename, prod_filename);
-                if rename_taks.is_err() {
-                    let error = rename_taks.err().unwrap();
-                    println!("Error renaming file: {}", error);
-                }
-            } else {
-                println!("Deleting file");
-                let delete_task = fs::remove_file(filename);
-                if delete_task.is_err() {
-                    let error = delete_task.err().unwrap();
-                    println!("Error deleting file: {}", error);
-                }
-            }
+            (output.status, output.stdout, output.stderr)
         })
         .await
         .expect("Worker task failed");
+
+        let (status, stdout, stderr) = processing_result;
+
+        if status.success() {
+            let conn = db.connect().expect("Failed to connect to DB");
+    
+            let mut stmt = conn
+                .prepare("INSERT INTO tasks (public_id, data) VALUES (?1, ?2)")
+                .await
+                .expect("Failed to prepare statement");
+    
+            let grype_output = String::from_utf8_lossy(&stdout).to_string();
+            stmt.execute([task.filename.clone(), grype_output]).await.expect("Failed to insert data");
+        } else {
+            let grype_error = String::from_utf8_lossy(&stderr).to_string();
+
+            println!("error from grype: {}", grype_error);
+        }
+
+        if task.production {
+            println!("Renaming file");
+            let prod_filename = format!("{}/{}-prod-sbom.json", prod_save_location, task.filename);
+            let rename_taks = fs::rename(&filename_for_move, prod_filename);
+            if rename_taks.is_err() {
+                let error = rename_taks.err().unwrap();
+                println!("Error renaming file: {}", error);
+            }
+        } else {
+            println!("Deleting file");
+            let delete_task = fs::remove_file(&filename_for_move);
+            if delete_task.is_err() {
+                let error = delete_task.err().unwrap();
+                println!("Error deleting file: {}", error);
+            }
+        }
     }
 }
 
