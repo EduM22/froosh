@@ -1,14 +1,16 @@
 use axum::{
-    extract::{Multipart, Path, Query, State}, http::{HeaderMap, HeaderValue, StatusCode}, response::IntoResponse, routing::{get, post}, Router
+    extract::{Multipart, Path, Query, State}, http::{HeaderMap, HeaderValue, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router
 };
 use clap::Args;
 use libsql::Database;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{fs, fs::File, io::Write, sync::Arc};
 use tokio::task;
 use tokio::fs::create_dir_all;
 use std::path::Path as StdPath;
 use nanoid::nanoid;
+
+use super::utils::verify_password;
 
 #[derive(Args, Debug)]
 /// Starts the server
@@ -33,7 +35,19 @@ struct AppState {
 struct SbomTask {
     production: bool,
     filename: String,
+    project: String,
     data: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    email: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct LoginResponse {
+    token: String,
 }
 
 fn deserialize_prod<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
@@ -76,6 +90,9 @@ impl RunCmd {
         tokio::spawn(worker(rx, worker_db, sboms_location));
 
         let app = Router::new()
+            .route("/login", post(login))
+            .route("/projects", get(projects))
+            .route("/projects/{id}", get(project))
             .route("/upload", post(upload_sbom))
             .route("/tasks/{id}", get(task))
             .with_state(state);
@@ -94,6 +111,47 @@ impl RunCmd {
 
         axum::serve(listener, app).await.unwrap();
     }
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<LoginRequest>,
+) -> impl IntoResponse {
+    let conn = state.db.connect().unwrap();
+    let mut stmt = conn.prepare("SELECT password FROM users WHERE email = ?").await.unwrap();
+
+    let row = stmt.query([payload.email]).await.unwrap().next().await.unwrap().unwrap();
+    let stored_hash = row.get::<String>(0).unwrap();
+
+    match verify_password(&payload.password.as_bytes(), stored_hash) {
+        Ok(_) => {
+            // TODO: generate token
+            let token = "".to_string();
+
+            return (StatusCode::OK, Json(LoginResponse { token })).into_response();
+        },
+        Err(e) => {
+            println!("Verification failed: {}", e);
+            return (StatusCode::UNAUTHORIZED, "Invalid credentials").into_response();
+        },
+    }
+}
+
+async fn projects(
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _conn = state.db.connect().unwrap();
+
+    Ok(StatusCode::OK)
+}
+
+async fn project(
+    Path(_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _conn = state.db.connect().unwrap();
+
+    Ok(StatusCode::OK)
 }
 
 async fn task(
@@ -130,7 +188,7 @@ async fn upload_sbom(
 
             state
                 .sender
-                .send_async(SbomTask { production: params.prod.unwrap_or(false), filename: id.clone(), data })
+                .send_async(SbomTask { project: "test".to_string(), production: params.prod.unwrap_or(false), filename: id.clone(), data })
                 .await
                 .map_err(|_| {
                     (
@@ -178,12 +236,12 @@ async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_loc
             let conn = db.connect().expect("Failed to connect to DB");
     
             let mut stmt = conn
-                .prepare("INSERT INTO tasks (public_id, data) VALUES (?1, ?2)")
+                .prepare("INSERT INTO tasks (public_id, data, project) VALUES (?1, ?2, ?3)")
                 .await
                 .expect("Failed to prepare statement");
     
             let grype_output = String::from_utf8_lossy(&stdout).to_string();
-            stmt.execute([task.filename.clone(), grype_output]).await.expect("Failed to insert data");
+            stmt.execute([task.filename.clone(), grype_output, task.project.clone()]).await.expect("Failed to insert data");
         } else {
             let grype_error = String::from_utf8_lossy(&stderr).to_string();
 

@@ -1,0 +1,16 @@
+---
+import Layout from '../layouts/Layout.astro';
+
+function isLoggedIn() {
+	return false;
+}
+
+if (!isLoggedIn()) {
+  return Astro.redirect("/login");
+}
+---
+
+
+<Layout>
+	<h2>index</h2>
+</Layout>
