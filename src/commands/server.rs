@@ -1,14 +1,18 @@
 use axum::{
-    extract::{Multipart, Path, Query, State}, http::{HeaderMap, HeaderValue, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router
+    extract::{Multipart, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
 };
 use clap::Args;
 use libsql::Database;
-use serde::{Deserialize, Deserializer, Serialize};
-use std::{fs, fs::File, io::Write, sync::Arc};
-use tokio::task;
-use tokio::fs::create_dir_all;
-use std::path::Path as StdPath;
 use nanoid::nanoid;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::path::Path as StdPath;
+use std::{fs, fs::File, io::Write, sync::Arc};
+use tokio::fs::create_dir_all;
+use tokio::task;
 
 use super::utils::verify_password;
 
@@ -58,7 +62,8 @@ where
     match opt.as_deref() {
         Some("true") => Ok(Some(true)),
         Some("false") => Ok(Some(false)),
-        Some("") | None => Ok(Some(true)),
+        Some("") => Ok(Some(true)),
+        None => Ok(Some(false)),
         _ => Ok(Some(false)),
     }
 }
@@ -83,7 +88,7 @@ impl RunCmd {
             db: server_db,
         });
 
-        let sboms_location = self.save_location.unwrap_or_else(|| { "/sboms".to_string() });
+        let sboms_location = self.save_location.unwrap_or_else(|| "/sboms".to_string());
 
         let _ = ensure_path_exists(&sboms_location).await;
 
@@ -118,9 +123,19 @@ async fn login(
     Json(payload): Json<LoginRequest>,
 ) -> impl IntoResponse {
     let conn = state.db.connect().unwrap();
-    let mut stmt = conn.prepare("SELECT password FROM users WHERE email = ?").await.unwrap();
+    let mut stmt = conn
+        .prepare("SELECT password FROM users WHERE email = ?")
+        .await
+        .unwrap();
 
-    let row = stmt.query([payload.email]).await.unwrap().next().await.unwrap().unwrap();
+    let row = stmt
+        .query([payload.email])
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     let stored_hash = row.get::<String>(0).unwrap();
 
     match verify_password(&payload.password.as_bytes(), stored_hash) {
@@ -129,17 +144,15 @@ async fn login(
             let token = "".to_string();
 
             return (StatusCode::OK, Json(LoginResponse { token })).into_response();
-        },
+        }
         Err(e) => {
             println!("Verification failed: {}", e);
             return (StatusCode::UNAUTHORIZED, "Invalid credentials").into_response();
-        },
+        }
     }
 }
 
-async fn projects(
-    State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, String)> {
+async fn projects(State(state): State<Arc<AppState>>) -> Result<StatusCode, (StatusCode, String)> {
     let _conn = state.db.connect().unwrap();
 
     Ok(StatusCode::OK)
@@ -179,23 +192,30 @@ async fn upload_sbom(
             let data = file.to_vec();
 
             let alphabet: [char; 62] = [
-                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-                'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
-                'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z'
+                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+                'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+                'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+                'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
             ];
 
             let id = nanoid!(18, &alphabet);
 
             state
                 .sender
-                .send_async(SbomTask { project: "test".to_string(), production: params.prod.unwrap_or(false), filename: id.clone(), data })
+                .send_async(SbomTask {
+                    project: "test".to_string(),
+                    production: params.prod.unwrap_or(false),
+                    filename: id.clone(),
+                    data,
+                })
                 .await
                 .map_err(|_| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to queue file".to_string(),
                     )
-                }).unwrap();
+                })
+                .unwrap();
 
             let mut headers = HeaderMap::new();
             headers.insert("X-Froosh-Task-Id", HeaderValue::from_str(&id).unwrap());
@@ -234,14 +254,16 @@ async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_loc
 
         if status.success() {
             let conn = db.connect().expect("Failed to connect to DB");
-    
+
             let mut stmt = conn
                 .prepare("INSERT INTO tasks (public_id, data, project) VALUES (?1, ?2, ?3)")
                 .await
                 .expect("Failed to prepare statement");
-    
+
             let grype_output = String::from_utf8_lossy(&stdout).to_string();
-            stmt.execute([task.filename.clone(), grype_output, task.project.clone()]).await.expect("Failed to insert data");
+            stmt.execute([task.filename.clone(), grype_output, task.project.clone()])
+                .await
+                .expect("Failed to insert data");
         } else {
             let grype_error = String::from_utf8_lossy(&stderr).to_string();
 
