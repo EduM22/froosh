@@ -54,6 +54,19 @@ struct LoginResponse {
     token: String,
 }
 
+#[derive(Serialize)]
+struct Project {
+    id: String,
+    name: String,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct Task {
+    id: String,
+    data: String,
+}
+
 fn deserialize_prod<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: Deserializer<'de>,
@@ -152,28 +165,88 @@ async fn login(
     }
 }
 
-async fn projects(State(state): State<Arc<AppState>>) -> Result<StatusCode, (StatusCode, String)> {
-    let _conn = state.db.connect().unwrap();
+async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let conn = state.db.connect().unwrap();
 
-    Ok(StatusCode::OK)
+    let mut stmt = conn.prepare("SELECT p.id, p.public_id, p.name, p.description 
+                 FROM projects p
+                 JOIN user_projects up ON p.id = up.project_id
+                 WHERE up.user_id = ?1").await.expect("Failed to prepare statement");
+
+    let data = stmt.query([1]).await;
+    if data.is_ok() {
+        let mut rows = data.unwrap();
+
+        let mut local_projects = Vec::new();
+
+        while let Some(row) = rows.next().await.unwrap() {
+            local_projects.push(Project {
+                id: row.get(1).unwrap(),
+                name: row.get(2).unwrap(),
+                description: row.get(3).unwrap(),
+            });
+        }
+
+        return (StatusCode::OK, Json(local_projects)).into_response();
+    }
+
+    return (StatusCode::NOT_FOUND, "").into_response();
 }
 
 async fn project(
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let _conn = state.db.connect().unwrap();
+) -> impl IntoResponse {
+    let conn = state.db.connect().unwrap();
+    
+    let mut stmt = conn.prepare("SELECT p.id, p.public_id, p.name, p.description
+                 FROM projects p
+                 JOIN user_projects up ON p.id = up.project_id
+                 WHERE up.user_id = ?1 AND p.public_id = ?2").await.unwrap();
 
-    Ok(StatusCode::OK)
+    let data = stmt.query_row(["1", &id]).await;
+
+    if data.is_ok() {
+        let row = data.unwrap();
+
+        let local_project = Project {
+            id: row.get(1).unwrap(),
+            name: row.get(2).unwrap(),
+            description: row.get(3).unwrap()
+        };
+
+        return (StatusCode::OK, Json(local_project)).into_response();
+    }
+
+    return (StatusCode::NOT_FOUND, "").into_response();
 }
 
 async fn task(
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let _conn = state.db.connect().unwrap();
+) -> impl IntoResponse  {
+    let conn = state.db.connect().unwrap();
 
-    Ok(StatusCode::OK)
+    let mut stmt = conn.prepare("SELECT t.id, t.public_id, t.project, t.data
+                 FROM tasks t
+                 JOIN projects p ON t.project = p.public_id
+                 JOIN user_projects up ON p.id = up.project_id
+                 WHERE up.user_id = ?1 AND t.public_id = ?2").await.unwrap();
+
+    let data = stmt.query_row(["1", &id]).await;
+
+    if data.is_ok() {
+        let row = data.unwrap();
+
+        let local_task = Task {
+            id: row.get(1).unwrap(),
+            data: row.get(3).unwrap()
+        };
+
+        return (StatusCode::OK, Json(local_task)).into_response();
+    }
+
+    return (StatusCode::NOT_FOUND, "").into_response();
 }
 
 async fn upload_sbom(
