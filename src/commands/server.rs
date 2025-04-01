@@ -2,7 +2,7 @@ use axum::{
     extract::{Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use clap::Args;
@@ -61,6 +61,12 @@ struct Project {
     description: String,
 }
 
+#[derive(Deserialize)]
+struct CreateProject {
+    name: String,
+    description: String,
+}
+
 #[derive(Serialize)]
 struct Task {
     id: String,
@@ -110,7 +116,9 @@ impl RunCmd {
         let app = Router::new()
             .route("/login", post(login))
             .route("/projects", get(projects))
+            .route("/projects", post(create_project))
             .route("/projects/{id}", get(project))
+            .route("/projects/{id}", delete(remove_project))
             .route("/upload", post(upload_sbom))
             .route("/tasks/{id}", get(task))
             .with_state(state);
@@ -165,13 +173,58 @@ async fn login(
     }
 }
 
+async fn create_project(State(state): State<Arc<AppState>>, Json(payload): Json<CreateProject>) -> impl IntoResponse {
+    let conn = state.db.connect().unwrap();
+
+    let tx = conn.transaction().await.unwrap();
+
+    let public_id = nanoid();
+    let public_id_c = public_id.clone();
+    let returned_id = public_id_c.clone();
+    let name = payload.name;
+    let description = payload.description;
+    let uid = "1".to_string();
+    let uid_c = uid.clone();
+
+    let project_task = tx.execute("INSERT INTO projects (public_id, name, description, owner_id) VALUES (?1, ?2, ?3, ?4);", [public_id, name, description, uid]).await;
+
+    if project_task.is_err() {
+        //TODO: check if 500 instead of bad request
+        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+    }
+
+    let user_project_task = tx.execute("INSERT INTO user_projects (user_id, project_id) VALUES (?1, (SELECT id FROM projects WHERE public_id = ?2));",[uid_c, public_id_c],).await;
+
+    if user_project_task.is_err() {
+        //TODO: check if 500 instead of bad request
+        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+    }
+
+    let tx_task = tx.commit().await;
+
+    if tx_task.is_err() {
+        //TODO: check if 500 instead of bad request
+        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert("Location", HeaderValue::from_str(&returned_id).unwrap());
+
+    return (StatusCode::CREATED, headers).into_response();
+}
+
 async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let conn = state.db.connect().unwrap();
 
-    let mut stmt = conn.prepare("SELECT p.id, p.public_id, p.name, p.description 
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.public_id, p.name, p.description 
                  FROM projects p
                  JOIN user_projects up ON p.id = up.project_id
-                 WHERE up.user_id = ?1").await.expect("Failed to prepare statement");
+                 WHERE up.user_id = ?1",
+        )
+        .await
+        .expect("Failed to prepare statement");
 
     let data = stmt.query([1]).await;
     if data.is_ok() {
@@ -193,16 +246,18 @@ async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     return (StatusCode::NOT_FOUND, "").into_response();
 }
 
-async fn project(
-    Path(id): Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+async fn project(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let conn = state.db.connect().unwrap();
-    
-    let mut stmt = conn.prepare("SELECT p.id, p.public_id, p.name, p.description
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.public_id, p.name, p.description
                  FROM projects p
                  JOIN user_projects up ON p.id = up.project_id
-                 WHERE up.user_id = ?1 AND p.public_id = ?2").await.unwrap();
+                 WHERE up.user_id = ?1 AND p.public_id = ?2",
+        )
+        .await
+        .unwrap();
 
     let data = stmt.query_row(["1", &id]).await;
 
@@ -212,7 +267,7 @@ async fn project(
         let local_project = Project {
             id: row.get(1).unwrap(),
             name: row.get(2).unwrap(),
-            description: row.get(3).unwrap()
+            description: row.get(3).unwrap(),
         };
 
         return (StatusCode::OK, Json(local_project)).into_response();
@@ -221,17 +276,44 @@ async fn project(
     return (StatusCode::NOT_FOUND, "").into_response();
 }
 
-async fn task(
+async fn remove_project(
     Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse  {
+) -> impl IntoResponse {
     let conn = state.db.connect().unwrap();
 
-    let mut stmt = conn.prepare("SELECT t.id, t.public_id, t.project, t.data
+    let tx = conn.transaction().await.unwrap();
+
+    let uid = "1".to_string();
+    let local_id = id.clone(); // fix
+    let local_uid = uid.clone(); // fix
+                                 //TODO: fix get uid
+    tx.execute("DELETE FROM tasks WHERE project = (SELECT public_id FROM projects WHERE id = ?1 AND owner_id = ?2);", [id, uid]).await.unwrap();
+    tx.execute(
+        "DELETE FROM projects WHERE id = ?1 AND owner_id = ?2;",
+        [local_id, local_uid],
+    )
+    .await
+    .unwrap();
+
+    tx.commit().await.unwrap();
+
+    return (StatusCode::NOT_FOUND, "").into_response();
+}
+
+async fn task(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let conn = state.db.connect().unwrap();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.id, t.public_id, t.project, t.data
                  FROM tasks t
                  JOIN projects p ON t.project = p.public_id
                  JOIN user_projects up ON p.id = up.project_id
-                 WHERE up.user_id = ?1 AND t.public_id = ?2").await.unwrap();
+                 WHERE up.user_id = ?1 AND t.public_id = ?2",
+        )
+        .await
+        .unwrap();
 
     let data = stmt.query_row(["1", &id]).await;
 
@@ -240,7 +322,7 @@ async fn task(
 
         let local_task = Task {
             id: row.get(1).unwrap(),
-            data: row.get(3).unwrap()
+            data: row.get(3).unwrap(),
         };
 
         return (StatusCode::OK, Json(local_task)).into_response();
@@ -264,14 +346,7 @@ async fn upload_sbom(
             let file = field.bytes().await.unwrap().clone();
             let data = file.to_vec();
 
-            let alphabet: [char; 62] = [
-                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
-                'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
-                'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
-                'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
-            ];
-
-            let id = nanoid!(18, &alphabet);
+            let id = nanoid();
 
             state
                 .sender
@@ -368,4 +443,16 @@ async fn ensure_path_exists(path: &str) -> std::io::Result<()> {
         create_dir_all(path).await?;
     }
     Ok(())
+}
+
+fn nanoid() -> String {
+    let alphabet: [char; 62] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+        'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
+        's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    ];
+    let id = nanoid!(18, &alphabet);
+
+    return id;
 }
