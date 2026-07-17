@@ -10,9 +10,8 @@ use libsql::Database;
 use nanoid::nanoid;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path as StdPath;
-use std::{fs, fs::File, io::Write, sync::Arc};
+use std::{fs::File, io::Write, sync::Arc};
 use tokio::fs::create_dir_all;
-use tokio::task;
 
 use super::utils::verify_password;
 
@@ -89,8 +88,15 @@ where
 
 #[derive(Deserialize)]
 struct UploadParams {
+    project: String,
     #[serde(default, deserialize_with = "deserialize_prod")]
     prod: Option<bool>,
+}
+
+async fn connect_db(db: &Database) -> Result<libsql::Connection, libsql::Error> {
+    let conn = db.connect()?;
+    conn.execute("PRAGMA foreign_keys = ON;", ()).await?;
+    Ok(conn)
 }
 
 impl RunCmd {
@@ -117,10 +123,10 @@ impl RunCmd {
             .route("/login", post(login))
             .route("/projects", get(projects))
             .route("/projects", post(create_project))
-            .route("/projects/{id}", get(project))
-            .route("/projects/{id}", delete(remove_project))
+            .route("/projects/:id", get(project))
+            .route("/projects/:id", delete(remove_project))
             .route("/upload", post(upload_sbom))
-            .route("/tasks/{id}", get(task))
+            .route("/tasks/:id", get(task))
             .with_state(state);
 
         let mut ip = "127.0.0.1";
@@ -143,23 +149,52 @@ async fn login(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
-    let mut stmt = conn
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(e) => {
+            println!("Database connection failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response();
+        }
+    };
+    let mut stmt = match conn
         .prepare("SELECT password FROM users WHERE email = ?")
         .await
-        .unwrap();
+    {
+        Ok(s) => s,
+        Err(e) => {
+            println!("Prepare statement failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Prepare statement failed").into_response();
+        }
+    };
 
-    let row = stmt
-        .query([payload.email])
-        .await
-        .unwrap()
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    let stored_hash = row.get::<String>(0).unwrap();
+    let mut rows = match stmt.query([payload.email]).await {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Query failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Query failed").into_response();
+        }
+    };
 
-    match verify_password(&payload.password.as_bytes(), stored_hash) {
+    let row = match rows.next().await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (StatusCode::UNAUTHORIZED, "Invalid credentials").into_response();
+        }
+        Err(e) => {
+            println!("Rows next failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database query error").into_response();
+        }
+    };
+
+    let stored_hash = match row.get::<String>(0) {
+        Ok(h) => h,
+        Err(e) => {
+            println!("Row get failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database row error").into_response();
+        }
+    };
+
+    match verify_password(payload.password.as_bytes(), stored_hash) {
         Ok(_) => {
             // TODO: generate token
             let token = "".to_string();
@@ -173,10 +208,19 @@ async fn login(
     }
 }
 
-async fn create_project(State(state): State<Arc<AppState>>, Json(payload): Json<CreateProject>) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
+async fn create_project(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CreateProject>,
+) -> impl IntoResponse {
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
 
-    let tx = conn.transaction().await.unwrap();
+    let tx = match conn.transaction().await {
+        Ok(t) => t,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to start transaction").into_response(),
+    };
 
     let public_id = nanoid();
     let public_id_c = public_id.clone();
@@ -186,25 +230,32 @@ async fn create_project(State(state): State<Arc<AppState>>, Json(payload): Json<
     let uid = "1".to_string();
     let uid_c = uid.clone();
 
-    let project_task = tx.execute("INSERT INTO projects (public_id, name, description, owner_id) VALUES (?1, ?2, ?3, ?4);", [public_id, name, description, uid]).await;
+    let project_task = tx
+        .execute(
+            "INSERT INTO projects (public_id, name, description, owner_id) VALUES (?1, ?2, ?3, ?4);",
+            [public_id, name, description, uid],
+        )
+        .await;
 
     if project_task.is_err() {
-        //TODO: check if 500 instead of bad request
-        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to insert project").into_response();
     }
 
-    let user_project_task = tx.execute("INSERT INTO user_projects (user_id, project_id) VALUES (?1, (SELECT id FROM projects WHERE public_id = ?2));",[uid_c, public_id_c],).await;
+    let user_project_task = tx
+        .execute(
+            "INSERT INTO user_projects (user_id, project_id) VALUES (?1, (SELECT id FROM projects WHERE public_id = ?2));",
+            [uid_c, public_id_c],
+        )
+        .await;
 
     if user_project_task.is_err() {
-        //TODO: check if 500 instead of bad request
-        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to insert user project link").into_response();
     }
 
     let tx_task = tx.commit().await;
 
     if tx_task.is_err() {
-        //TODO: check if 500 instead of bad request
-        return (StatusCode::BAD_REQUEST, "Failed to create project").into_response();
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to commit transaction").into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -214,9 +265,12 @@ async fn create_project(State(state): State<Arc<AppState>>, Json(payload): Json<
 }
 
 async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
 
-    let mut stmt = conn
+    let mut stmt = match conn
         .prepare(
             "SELECT p.id, p.public_id, p.name, p.description 
                  FROM projects p
@@ -224,7 +278,10 @@ async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                  WHERE up.user_id = ?1",
         )
         .await
-        .expect("Failed to prepare statement");
+    {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare statement").into_response(),
+    };
 
     let data = stmt.query([1]).await;
     if data.is_ok() {
@@ -243,13 +300,19 @@ async fn projects(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         return (StatusCode::OK, Json(local_projects)).into_response();
     }
 
-    return (StatusCode::NOT_FOUND, "").into_response();
+    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to query projects").into_response();
 }
 
-async fn project(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
+async fn project(
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
 
-    let mut stmt = conn
+    let mut stmt = match conn
         .prepare(
             "SELECT p.id, p.public_id, p.name, p.description
                  FROM projects p
@@ -257,7 +320,10 @@ async fn project(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> 
                  WHERE up.user_id = ?1 AND p.public_id = ?2",
         )
         .await
-        .unwrap();
+    {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare statement").into_response(),
+    };
 
     let data = stmt.query_row(["1", &id]).await;
 
@@ -273,38 +339,66 @@ async fn project(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> 
         return (StatusCode::OK, Json(local_project)).into_response();
     }
 
-    return (StatusCode::NOT_FOUND, "").into_response();
+    return (StatusCode::NOT_FOUND, "Project not found").into_response();
 }
 
 async fn remove_project(
     Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
 
-    let tx = conn.transaction().await.unwrap();
+    let tx = match conn.transaction().await {
+        Ok(t) => t,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to start transaction").into_response(),
+    };
 
     let uid = "1".to_string();
     let local_id = id.clone(); // fix
     let local_uid = uid.clone(); // fix
-                                 //TODO: fix get uid
-    tx.execute("DELETE FROM tasks WHERE project = (SELECT public_id FROM projects WHERE id = ?1 AND owner_id = ?2);", [id, uid]).await.unwrap();
-    tx.execute(
-        "DELETE FROM projects WHERE id = ?1 AND owner_id = ?2;",
-        [local_id, local_uid],
-    )
-    .await
-    .unwrap();
 
-    tx.commit().await.unwrap();
+    if tx
+        .execute(
+            "DELETE FROM tasks WHERE project = (SELECT public_id FROM projects WHERE id = ?1 AND owner_id = ?2);",
+            [id, uid],
+        )
+        .await
+        .is_err()
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete tasks").into_response();
+    }
 
-    return (StatusCode::NOT_FOUND, "").into_response();
+    if tx
+        .execute(
+            "DELETE FROM projects WHERE id = ?1 AND owner_id = ?2;",
+            [local_id, local_uid],
+        )
+        .await
+        .is_err()
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete project").into_response();
+    }
+
+    if tx.commit().await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to commit transaction").into_response();
+    }
+
+    return (StatusCode::NO_CONTENT, "").into_response();
 }
 
-async fn task(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let conn = state.db.connect().unwrap();
+async fn task(
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
 
-    let mut stmt = conn
+    let mut stmt = match conn
         .prepare(
             "SELECT t.id, t.public_id, t.project, t.data
                  FROM tasks t
@@ -313,7 +407,10 @@ async fn task(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> imp
                  WHERE up.user_id = ?1 AND t.public_id = ?2",
         )
         .await
-        .unwrap();
+    {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare statement").into_response(),
+    };
 
     let data = stmt.query_row(["1", &id]).await;
 
@@ -328,7 +425,7 @@ async fn task(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> imp
         return (StatusCode::OK, Json(local_task)).into_response();
     }
 
-    return (StatusCode::NOT_FOUND, "").into_response();
+    return (StatusCode::NOT_FOUND, "Task not found").into_response();
 }
 
 async fn upload_sbom(
@@ -348,22 +445,25 @@ async fn upload_sbom(
 
             let id = nanoid();
 
-            state
+            match state
                 .sender
                 .send_async(SbomTask {
-                    project: "test".to_string(),
+                    project: params.project.clone(),
                     production: params.prod.unwrap_or(false),
                     filename: id.clone(),
                     data,
                 })
                 .await
-                .map_err(|_| {
-                    (
+            {
+                Ok(_) => {}
+                Err(_) => {
+                    return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to queue file".to_string(),
                     )
-                })
-                .unwrap();
+                        .into_response();
+                }
+            }
 
             let mut headers = HeaderMap::new();
             headers.insert("X-Froosh-Task-Id", HeaderValue::from_str(&id).unwrap());
@@ -375,7 +475,11 @@ async fn upload_sbom(
     (StatusCode::BAD_REQUEST, "No file uploaded").into_response()
 }
 
-async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_location: String) {
+async fn worker(
+    receiver: flume::Receiver<SbomTask>,
+    db: Arc<Database>,
+    save_location: String,
+) {
     while let Ok(task) = receiver.recv_async().await {
         println!("📥 Received file: {}", task.filename);
         println!("🔄 Processing file: {}", task.filename);
@@ -401,17 +505,32 @@ async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_loc
         let (status, stdout, stderr) = processing_result;
 
         if status.success() {
-            let conn = db.connect().expect("Failed to connect to DB");
+            let conn = match connect_db(&db).await {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("Failed to connect to DB in worker: {}", e);
+                    continue;
+                }
+            };
 
-            let mut stmt = conn
+            let mut stmt = match conn
                 .prepare("INSERT INTO tasks (public_id, data, project) VALUES (?1, ?2, ?3)")
                 .await
-                .expect("Failed to prepare statement");
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("Failed to prepare insert statement in worker: {}", e);
+                    continue;
+                }
+            };
 
             let grype_output = String::from_utf8_lossy(&stdout).to_string();
-            stmt.execute([task.filename.clone(), grype_output, task.project.clone()])
+            if let Err(e) = stmt
+                .execute([task.filename.clone(), grype_output, task.project.clone()])
                 .await
-                .expect("Failed to insert data");
+            {
+                println!("Failed to insert data in worker: {}", e);
+            }
         } else {
             let grype_error = String::from_utf8_lossy(&stderr).to_string();
 
@@ -420,17 +539,16 @@ async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_loc
 
         if task.production {
             println!("Renaming file");
-            let prod_filename = format!("{}/{}-prod-sbom.json", prod_save_location, task.filename);
-            let rename_taks = fs::rename(&filename_for_move, prod_filename);
-            if rename_taks.is_err() {
-                let error = rename_taks.err().unwrap();
+            let prod_filename = format!(
+                "{}/{}-prod-sbom.json",
+                prod_save_location, task.filename
+            );
+            if let Err(error) = tokio::fs::rename(&filename_for_move, prod_filename).await {
                 println!("Error renaming file: {}", error);
             }
         } else {
             println!("Deleting file");
-            let delete_task = fs::remove_file(&filename_for_move);
-            if delete_task.is_err() {
-                let error = delete_task.err().unwrap();
+            if let Err(error) = tokio::fs::remove_file(&filename_for_move).await {
                 println!("Error deleting file: {}", error);
             }
         }
@@ -438,21 +556,5 @@ async fn worker(receiver: flume::Receiver<SbomTask>, db: Arc<Database>, save_loc
 }
 
 async fn ensure_path_exists(path: &str) -> std::io::Result<()> {
-    let path = StdPath::new(path);
-    if !path.exists() {
-        create_dir_all(path).await?;
-    }
-    Ok(())
-}
-
-fn nanoid() -> String {
-    let alphabet: [char; 62] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
-        'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
-        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r',
-        's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
-    ];
-    let id = nanoid!(18, &alphabet);
-
-    return id;
+    tokio::fs::create_dir_all(path).await
 }

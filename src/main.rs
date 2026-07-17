@@ -30,6 +30,7 @@ async fn main() {
 
 async fn init_db_tables(db: &Database) {
     let conn = db.connect().unwrap();
+    conn.execute("PRAGMA foreign_keys = ON;", ()).await.unwrap();
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS users (
