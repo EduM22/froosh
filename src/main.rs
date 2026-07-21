@@ -1,6 +1,6 @@
 mod commands;
 use crate::commands::RunCmd;
-use clap::{command, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use libsql::{Builder, Database};
 
 #[derive(Parser, Debug)]
@@ -19,18 +19,27 @@ enum Command {
 async fn main() {
     let cli_args = Cli::parse();
 
-    let db = Builder::new_local("local.db").build().await.unwrap();
+    let db = match Builder::new_local("local.db").build().await {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("Failed to initialize database: {}", e);
+            std::process::exit(1);
+        }
+    };
 
-    init_db_tables(&db).await;
+    if let Err(e) = init_db_tables(&db).await {
+        eprintln!("Failed to create database schema: {}", e);
+        std::process::exit(1);
+    }
 
     match cli_args.command {
         Command::Run(cmd) => cmd.run(db).await,
     }
 }
 
-async fn init_db_tables(db: &Database) {
-    let conn = db.connect().unwrap();
-    conn.execute("PRAGMA foreign_keys = ON;", ()).await.unwrap();
+async fn init_db_tables(db: &Database) -> Result<(), libsql::Error> {
+    let conn = db.connect()?;
+    conn.execute("PRAGMA foreign_keys = ON;", ()).await?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS users (
@@ -41,8 +50,7 @@ async fn init_db_tables(db: &Database) {
     );",
         (),
     )
-    .await
-    .unwrap();
+    .await?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -57,8 +65,7 @@ async fn init_db_tables(db: &Database) {
     );",
         (),
     )
-    .await
-    .unwrap();
+    .await?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS user_projects (
@@ -70,18 +77,55 @@ async fn init_db_tables(db: &Database) {
     );",
         (),
     )
-    .await
-    .unwrap();
+    .await?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         public_id TEXT UNIQUE NOT NULL,
         project TEXT NOT NULL,
-        data TEXT NOT NULL
+        data TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );",
         (),
     )
-    .await
-    .unwrap();
+    .await?;
+
+    let _ = conn
+        .execute(
+            "ALTER TABLE tasks ADD COLUMN created_at TEXT;",
+            (),
+        )
+        .await;
+
+    let _ = conn
+        .execute(
+            "UPDATE tasks SET created_at = datetime('now') WHERE created_at IS NULL;",
+            (),
+        )
+        .await;
+
+    let mut stmt = conn.prepare("SELECT COUNT(*) FROM users;").await?;
+    let mut rows = stmt.query(()).await?;
+    if let Some(row) = rows.next().await? {
+        let count: i64 = row.get(0)?;
+        if count == 0 {
+            if let Ok(password_hash) = crate::commands::utils::hash_password(b"Password1") {
+                if let Err(e) = conn
+                    .execute(
+                        "INSERT INTO users (name, email, password) VALUES (?1, ?2, ?3);",
+                        libsql::params!["Admin", "admin@froosh.local", password_hash],
+                    )
+                    .await
+                {
+                    eprintln!("Failed to seed default user: {}", e);
+                } else {
+                    println!("👤 Created default admin user: admin@froosh.local (password: Password1)");
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
+

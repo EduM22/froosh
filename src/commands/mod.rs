@@ -1,4 +1,4 @@
 mod server;
-mod utils;
+pub mod utils;
 
 pub use server::RunCmd;
