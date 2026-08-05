@@ -46,11 +46,16 @@ async fn init_db_tables(db: &Database) -> Result<(), libsql::Error> {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         email TEXT UNIQUE NOT NULL,
-        password TEXT NOT NULL
+        password TEXT NOT NULL,
+        must_change_password INTEGER DEFAULT 0
     );",
         (),
     )
     .await?;
+
+    let _ = conn
+        .execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0;", ())
+        .await;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -109,7 +114,7 @@ async fn init_db_tables(db: &Database) -> Result<(), libsql::Error> {
             if let Ok(password_hash) = crate::commands::utils::hash_password(b"Password1") {
                 if let Err(e) = conn
                     .execute(
-                        "INSERT INTO users (name, email, password) VALUES (?1, ?2, ?3);",
+                        "INSERT INTO users (name, email, password, must_change_password) VALUES (?1, ?2, ?3, 1);",
                         libsql::params!["Admin", "admin@froosh.local", password_hash],
                     )
                     .await

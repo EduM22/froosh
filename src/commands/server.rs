@@ -105,6 +105,7 @@ struct RegisterRequest {
 #[derive(Serialize)]
 struct LoginResponse {
     token: String,
+    must_change_password: bool,
 }
 
 #[derive(Serialize)]
@@ -209,6 +210,7 @@ impl RunCmd {
             .route("/dash", get(serve_dashboard))
             .route("/login", post(login))
             .route("/users", post(create_user))
+            .route("/users/me/password", post(change_password))
             .route("/projects", get(projects))
             .route("/projects", post(create_project))
             .route("/projects/{id}", get(project))
@@ -289,7 +291,7 @@ async fn login(
         }
     };
     let mut stmt = match conn
-        .prepare("SELECT id, password FROM users WHERE email = ?")
+        .prepare("SELECT id, password, COALESCE(must_change_password, 0) FROM users WHERE email = ?")
         .await
     {
         Ok(s) => s,
@@ -334,9 +336,19 @@ async fn login(
         }
     };
 
+    let must_change_password_raw: i64 = row.get(2).unwrap_or(0);
+    let must_change_password = must_change_password_raw != 0;
+
     match verify_password(payload.password.as_bytes(), stored_hash) {
         Ok(_) => match generate_token(user_id, &state.jwt_secret) {
-            Ok(token) => (StatusCode::OK, Json(LoginResponse { token })).into_response(),
+            Ok(token) => (
+                StatusCode::OK,
+                Json(LoginResponse {
+                    token,
+                    must_change_password,
+                }),
+            )
+                .into_response(),
             Err(e) => {
                 eprintln!("Token generation error: {}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Token generation failed").into_response()
@@ -391,7 +403,7 @@ async fn create_user(
     };
 
     let mut insert_stmt = match conn
-        .prepare("INSERT INTO users (name, email, password) VALUES (?1, ?2, ?3)")
+        .prepare("INSERT INTO users (name, email, password, must_change_password) VALUES (?1, ?2, ?3, 1)")
         .await
     {
         Ok(s) => s,
@@ -407,6 +419,49 @@ async fn create_user(
     }
 
     (StatusCode::CREATED, "User created successfully").into_response()
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    new_password: String,
+}
+
+async fn change_password(
+    AuthUser(user_id): AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> impl IntoResponse {
+    if payload.new_password.trim().len() < 6 {
+        return (StatusCode::BAD_REQUEST, "Password must be at least 6 characters long").into_response();
+    }
+
+    let conn = match connect_db(&state.db).await {
+        Ok(c) => c,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database connection failed").into_response(),
+    };
+
+    let password_hash = match hash_password(payload.new_password.as_bytes()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Password hashing failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Password processing error").into_response();
+        }
+    };
+
+    let mut stmt = match conn
+        .prepare("UPDATE users SET password = ?1, must_change_password = 0 WHERE id = ?2")
+        .await
+    {
+        Ok(s) => s,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to prepare update statement").into_response(),
+    };
+
+    if let Err(e) = stmt.execute(libsql::params![password_hash, user_id]).await {
+        eprintln!("Failed to update password: {}", e);
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to update password").into_response();
+    }
+
+    (StatusCode::OK, "Password updated successfully").into_response()
 }
 
 async fn create_project(
