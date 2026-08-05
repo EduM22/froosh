@@ -1,7 +1,10 @@
 use axum::{
     extract::{FromRequestParts, Multipart, Path, Query, State},
     http::{request::Parts, HeaderMap, HeaderValue, StatusCode},
-    response::{Html, IntoResponse},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse,
+    },
     routing::{delete, get, post},
     Json, Router,
 };
@@ -9,9 +12,17 @@ use clap::Args;
 use libsql::Database;
 use nanoid::nanoid;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{fs::File, io::Write, sync::Arc};
+use std::{convert::Infallible, fs::File, io::Write, sync::Arc};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 
 use super::utils::{generate_token, hash_password, verify_password, verify_token};
+
+#[derive(Clone, Serialize, Debug)]
+pub struct TaskUpdateEvent {
+    pub project_id: String,
+    pub task_id: String,
+    pub status: String,
+}
 
 #[derive(Args, Debug)]
 /// Starts the server
@@ -32,6 +43,7 @@ struct AppState {
     sender: flume::Sender<SbomTask>,
     db: Arc<Database>,
     jwt_secret: Vec<u8>,
+    tx_events: tokio::sync::broadcast::Sender<TaskUpdateEvent>,
 }
 
 struct AuthUser(pub i64);
@@ -48,11 +60,22 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             .get("authorization")
             .and_then(|h| h.to_str().ok());
 
-        if let Some(auth_header) = auth_header {
-            if let Some(token) = auth_header.strip_prefix("Bearer ") {
-                if let Ok(user_id) = verify_token(token, &state.jwt_secret) {
-                    return Ok(AuthUser(user_id));
+        let token_from_header = auth_header.and_then(|h| h.strip_prefix("Bearer "));
+
+        let token_from_query = parts.uri.query().and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let mut kv = pair.split('=');
+                if kv.next() == Some("token") {
+                    kv.next()
+                } else {
+                    None
                 }
+            })
+        });
+
+        if let Some(token) = token_from_header.or(token_from_query) {
+            if let Ok(user_id) = verify_token(token, &state.jwt_secret) {
+                return Ok(AuthUser(user_id));
             }
         }
 
@@ -101,6 +124,16 @@ struct CreateProject {
 struct Task {
     id: String,
     data: String,
+    status: String,
+    error_message: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+struct SeverityCounts {
+    critical: usize,
+    high: usize,
+    medium: usize,
+    low: usize,
 }
 
 #[derive(Serialize)]
@@ -109,7 +142,9 @@ struct TaskItem {
     project: String,
     is_prod: bool,
     vuln_count: usize,
+    severities: SeverityCounts,
     status: String,
+    error_message: Option<String>,
     created_at: String,
 }
 
@@ -143,6 +178,7 @@ async fn connect_db(db: &Database) -> Result<libsql::Connection, libsql::Error> 
 impl RunCmd {
     pub async fn run(self, db: Database) {
         let (tx, rx) = flume::unbounded::<SbomTask>();
+        let (tx_events, _rx_events) = tokio::sync::broadcast::channel::<TaskUpdateEvent>(256);
 
         let db = Arc::new(db);
 
@@ -157,6 +193,7 @@ impl RunCmd {
             sender: tx.clone(),
             db: server_db,
             jwt_secret,
+            tx_events: tx_events.clone(),
         });
 
         let sboms_location = self.save_location.unwrap_or_else(|| "./sboms".to_string());
@@ -165,7 +202,7 @@ impl RunCmd {
             eprintln!("Failed to create SBOM directory '{}': {}", sboms_location, e);
         }
 
-        tokio::spawn(worker(rx, worker_db, sboms_location));
+        tokio::spawn(worker(rx, worker_db, sboms_location, tx_events));
 
         let app = Router::new()
             .route("/", get(serve_dashboard))
@@ -177,6 +214,7 @@ impl RunCmd {
             .route("/projects/{id}", get(project))
             .route("/projects/{id}", delete(remove_project))
             .route("/projects/{id}/tasks", get(project_tasks))
+            .route("/projects/{id}/events", get(project_events))
             .route("/upload", post(upload_sbom))
             .route("/tasks/{id}", get(task))
             .with_state(state);
@@ -567,7 +605,7 @@ async fn task(
 
     let mut stmt = match conn
         .prepare(
-            "SELECT t.public_id, t.data
+            "SELECT t.public_id, t.data, COALESCE(t.status, 'COMPLETED'), t.error_message
                  FROM tasks t
                  JOIN projects p ON t.project = p.public_id
                  JOIN user_projects up ON p.id = up.project_id
@@ -589,6 +627,8 @@ async fn task(
             let local_task = Task {
                 id: row.get(0).unwrap_or_default(),
                 data: row.get(1).unwrap_or_default(),
+                status: row.get(2).unwrap_or_else(|_| "COMPLETED".to_string()),
+                error_message: row.get(3).ok(),
             };
             (StatusCode::OK, Json(local_task)).into_response()
         }
@@ -609,7 +649,7 @@ async fn project_tasks(
 
     let mut stmt = match conn
         .prepare(
-            "SELECT t.public_id, t.data, p.prod_task, COALESCE(t.created_at, 'N/A')
+            "SELECT t.public_id, t.data, p.prod_task, COALESCE(t.created_at, 'N/A'), COALESCE(t.status, 'COMPLETED'), t.error_message
                  FROM tasks t
                  JOIN projects p ON t.project = p.public_id
                  JOIN user_projects up ON p.id = up.project_id
@@ -642,27 +682,52 @@ async fn project_tasks(
                 let data: String = row.get(1).unwrap_or_default();
                 let prod_task: Option<String> = row.get(2).ok();
                 let created_at: String = row.get(3).unwrap_or_else(|_| "Just now".to_string());
+                let status: String = row.get(4).unwrap_or_else(|_| "COMPLETED".to_string());
+                let error_message: Option<String> = row.get(5).ok();
 
                 let is_prod = prod_task.as_deref() == Some(&public_id);
-                
-                let vuln_count = if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
+
+                let mut severities = SeverityCounts::default();
+                let mut vuln_count = 0;
+
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
                     if let Some(m) = json.get("matches").and_then(|m| m.as_array()) {
-                        m.len()
+                        vuln_count = m.len();
+                        for match_obj in m {
+                            if let Some(sev) = match_obj.pointer("/vulnerability/severity").and_then(|s| s.as_str()) {
+                                match sev.to_lowercase().as_str() {
+                                    "critical" => severities.critical += 1,
+                                    "high" => severities.high += 1,
+                                    "medium" => severities.medium += 1,
+                                    "low" => severities.low += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
                     } else if let Some(v) = json.get("vulnerabilities").and_then(|v| v.as_array()) {
-                        v.len()
-                    } else {
-                        0
+                        vuln_count = v.len();
+                        for vuln in v {
+                            if let Some(sev) = vuln.get("severity").and_then(|s| s.as_str()) {
+                                match sev.to_lowercase().as_str() {
+                                    "critical" => severities.critical += 1,
+                                    "high" => severities.high += 1,
+                                    "medium" => severities.medium += 1,
+                                    "low" => severities.low += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
-                } else {
-                    0
-                };
+                }
 
                 task_items.push(TaskItem {
                     id: public_id,
                     project: id.clone(),
                     is_prod,
                     vuln_count,
-                    status: "COMPLETED".to_string(),
+                    severities,
+                    status,
+                    error_message,
                     created_at,
                 });
             }
@@ -672,6 +737,25 @@ async fn project_tasks(
     }
 
     (StatusCode::OK, Json(task_items)).into_response()
+}
+
+async fn project_events(
+    AuthUser(_user_id): AuthUser,
+    Path(project_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.tx_events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(move |res| {
+        match res {
+            Ok(evt) if evt.project_id == project_id => {
+                let json_data = serde_json::to_string(&evt).unwrap_or_default();
+                Some(Ok(Event::default().event("task_update").data(json_data)))
+            }
+            _ => None,
+        }
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn upload_sbom(
@@ -695,6 +779,21 @@ async fn upload_sbom(
             };
 
             let id = nanoid!();
+
+            if let Ok(conn) = connect_db(&state.db).await {
+                let _ = conn
+                    .execute(
+                        "INSERT INTO tasks (public_id, project, data, status, created_at) VALUES (?1, ?2, '', 'PENDING', datetime('now'))",
+                        libsql::params![id.clone(), params.project.clone()],
+                    )
+                    .await;
+            }
+
+            let _ = state.tx_events.send(TaskUpdateEvent {
+                project_id: params.project.clone(),
+                task_id: id.clone(),
+                status: "PENDING".to_string(),
+            });
 
             match state
                 .sender
@@ -732,10 +831,27 @@ async fn worker(
     receiver: flume::Receiver<SbomTask>,
     db: Arc<Database>,
     save_location: String,
+    tx_events: tokio::sync::broadcast::Sender<TaskUpdateEvent>,
 ) {
     while let Ok(task) = receiver.recv_async().await {
         println!("📥 Received file: {}", task.filename);
         println!("🔄 Processing file: {}", task.filename);
+
+        if let Ok(conn) = connect_db(&db).await {
+            let _ = conn
+                .execute(
+                    "UPDATE tasks SET status = 'PROCESSING' WHERE public_id = ?1",
+                    libsql::params![task.filename.clone()],
+                )
+                .await;
+        }
+
+        let _ = tx_events.send(TaskUpdateEvent {
+            project_id: task.project.clone(),
+            task_id: task.filename.clone(),
+            status: "PROCESSING".to_string(),
+        });
+
         let prod_save_location = save_location.clone();
         let filename = format!("{}/{}-sbom.json", save_location, task.filename);
         let filename_for_move = filename.clone();
@@ -761,75 +877,107 @@ async fn worker(
         })
         .await;
 
-        let (status, stdout, stderr) = match processing_result {
-            Ok(Ok(res)) => res,
-            Ok(Err(err_msg)) => {
-                eprintln!("Worker IO/Command error: {}", err_msg);
-                continue;
-            }
-            Err(join_err) => {
-                eprintln!("Blocking worker task panicked: {}", join_err);
-                continue;
-            }
-        };
+        let conn = connect_db(&db).await;
 
-        if status.success() {
-            let conn = match connect_db(&db).await {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Failed to connect to DB in worker: {}", e);
-                    continue;
-                }
-            };
+        match processing_result {
+            Ok(Ok((status, stdout, _stderr))) if status.success() => {
+                let grype_output = String::from_utf8_lossy(&stdout).to_string();
+                if let Ok(ref conn) = conn {
+                    let stmt = conn
+                        .prepare("UPDATE tasks SET status = 'COMPLETED', data = ?1, error_message = NULL WHERE public_id = ?2")
+                        .await;
+                    if let Ok(mut s) = stmt {
+                        let _ = s.execute(libsql::params![grype_output, task.filename.clone()]).await;
+                    }
 
-            let mut stmt = match conn
-                .prepare("INSERT INTO tasks (public_id, data, project, created_at) VALUES (?1, ?2, ?3, datetime('now'))")
-                .await
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("Failed to prepare insert statement in worker: {}", e);
-                    continue;
-                }
-            };
-
-            let grype_output = String::from_utf8_lossy(&stdout).to_string();
-            if let Err(e) = stmt
-                .execute(libsql::params![task.filename.clone(), grype_output, task.project.clone()])
-                .await
-            {
-                eprintln!("Failed to insert data in worker: {}", e);
-            } else if task.production {
-                if let Ok(mut update_stmt) = conn
-                    .prepare("UPDATE projects SET prod_task = ?1 WHERE public_id = ?2")
-                    .await
-                {
-                    if let Err(e) = update_stmt
-                        .execute(libsql::params![task.filename.clone(), task.project.clone()])
-                        .await
-                    {
-                        eprintln!("Failed to update prod_task in worker: {}", e);
+                    if task.production {
+                        if let Ok(mut update_stmt) = conn
+                            .prepare("UPDATE projects SET prod_task = ?1 WHERE public_id = ?2")
+                            .await
+                        {
+                            let _ = update_stmt
+                                .execute(libsql::params![task.filename.clone(), task.project.clone()])
+                                .await;
+                        }
                     }
                 }
-            }
-        } else {
-            let grype_error = String::from_utf8_lossy(&stderr).to_string();
-            eprintln!("error from grype: {}", grype_error);
-        }
 
-        if task.production {
-            println!("Renaming file");
-            let prod_filename = format!(
-                "{}/{}-prod-sbom.json",
-                prod_save_location, task.filename
-            );
-            if let Err(error) = tokio::fs::rename(&filename_for_move, prod_filename).await {
-                eprintln!("Error renaming file: {}", error);
+                let _ = tx_events.send(TaskUpdateEvent {
+                    project_id: task.project.clone(),
+                    task_id: task.filename.clone(),
+                    status: "COMPLETED".to_string(),
+                });
+
+                if task.production {
+                    println!("Renaming file");
+                    let prod_filename = format!(
+                        "{}/{}-prod-sbom.json",
+                        prod_save_location, task.filename
+                    );
+                    let _ = tokio::fs::rename(&filename_for_move, prod_filename).await;
+                } else {
+                    println!("Deleting file");
+                    let _ = tokio::fs::remove_file(&filename_for_move).await;
+                }
             }
-        } else {
-            println!("Deleting file");
-            if let Err(error) = tokio::fs::remove_file(&filename_for_move).await {
-                eprintln!("Error deleting file: {}", error);
+            Ok(Ok((_, _, stderr))) => {
+                let grype_error = String::from_utf8_lossy(&stderr).to_string();
+                eprintln!("error from grype: {}", grype_error);
+                if let Ok(ref conn) = conn {
+                    let _ = conn
+                        .execute(
+                            "UPDATE tasks SET status = 'FAILED', error_message = ?1 WHERE public_id = ?2",
+                            libsql::params![grype_error, task.filename.clone()],
+                        )
+                        .await;
+                }
+
+                let _ = tx_events.send(TaskUpdateEvent {
+                    project_id: task.project.clone(),
+                    task_id: task.filename.clone(),
+                    status: "FAILED".to_string(),
+                });
+
+                let _ = tokio::fs::remove_file(&filename_for_move).await;
+            }
+            Ok(Err(err_msg)) => {
+                eprintln!("Worker IO/Command error: {}", err_msg);
+                if let Ok(ref conn) = conn {
+                    let _ = conn
+                        .execute(
+                            "UPDATE tasks SET status = 'FAILED', error_message = ?1 WHERE public_id = ?2",
+                            libsql::params![err_msg, task.filename.clone()],
+                        )
+                        .await;
+                }
+
+                let _ = tx_events.send(TaskUpdateEvent {
+                    project_id: task.project.clone(),
+                    task_id: task.filename.clone(),
+                    status: "FAILED".to_string(),
+                });
+
+                let _ = tokio::fs::remove_file(&filename_for_move).await;
+            }
+            Err(join_err) => {
+                let panic_msg = format!("Blocking worker task panicked: {}", join_err);
+                eprintln!("{}", panic_msg);
+                if let Ok(ref conn) = conn {
+                    let _ = conn
+                        .execute(
+                            "UPDATE tasks SET status = 'FAILED', error_message = ?1 WHERE public_id = ?2",
+                            libsql::params![panic_msg, task.filename.clone()],
+                        )
+                        .await;
+                }
+
+                let _ = tx_events.send(TaskUpdateEvent {
+                    project_id: task.project.clone(),
+                    task_id: task.filename.clone(),
+                    status: "FAILED".to_string(),
+                });
+
+                let _ = tokio::fs::remove_file(&filename_for_move).await;
             }
         }
     }

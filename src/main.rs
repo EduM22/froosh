@@ -84,7 +84,9 @@ async fn init_db_tables(db: &Database) -> Result<(), libsql::Error> {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         public_id TEXT UNIQUE NOT NULL,
         project TEXT NOT NULL,
-        data TEXT NOT NULL,
+        data TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'COMPLETED',
+        error_message TEXT,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );",
         (),
@@ -92,17 +94,11 @@ async fn init_db_tables(db: &Database) -> Result<(), libsql::Error> {
     .await?;
 
     let _ = conn
-        .execute(
-            "ALTER TABLE tasks ADD COLUMN created_at TEXT;",
-            (),
-        )
+        .execute("ALTER TABLE tasks ADD COLUMN status TEXT DEFAULT 'COMPLETED';", ())
         .await;
 
     let _ = conn
-        .execute(
-            "UPDATE tasks SET created_at = datetime('now') WHERE created_at IS NULL;",
-            (),
-        )
+        .execute("ALTER TABLE tasks ADD COLUMN error_message TEXT;", ())
         .await;
 
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM users;").await?;
