@@ -120,6 +120,47 @@
       gap: 0.5rem;
     }
 
+    .status-pill-warn {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--warning);
+      border-color: rgba(245, 158, 11, 0.3);
+    }
+
+    .status-pill-warn .status-dot {
+      background: var(--warning);
+      box-shadow: 0 0 8px var(--warning);
+    }
+
+    .status-pill-error {
+      background: rgba(244, 63, 94, 0.15);
+      color: var(--danger);
+      border-color: rgba(244, 63, 94, 0.3);
+    }
+
+    .status-pill-error .status-dot {
+      background: var(--danger);
+      box-shadow: 0 0 8px var(--danger);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    .member-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.75rem 1rem;
+      border-bottom: 1px solid var(--border-color);
+      gap: 0.75rem;
+    }
+
+    .member-row:last-child {
+      border-bottom: none;
+    }
+
     .status-dot {
       width: 6px;
       height: 6px;
@@ -309,7 +350,7 @@
       border-radius: var(--radius);
       padding: 1.5rem;
       backdrop-filter: blur(12px);
-      transition: all 0.25 ease;
+      transition: all 0.25s ease;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -630,12 +671,22 @@
       </div>
       <form id="invite-user-form">
         <div class="form-group">
+          <label for="invite-name">Name (optional)</label>
+          <input type="text" id="invite-name" class="form-input" placeholder="Jane Doe">
+        </div>
+        <div class="form-group">
           <label for="invite-email">Email Address</label>
           <input type="email" id="invite-email" class="form-input" placeholder="user@example.com" required>
         </div>
         <div class="form-group">
-          <label for="invite-password">Password</label>
-          <input type="password" id="invite-password" class="form-input" placeholder="••••••••" required>
+          <label for="invite-password">Temporary Password</label>
+          <input type="password" id="invite-password" class="form-input" placeholder="At least 8 characters" minlength="8" required>
+        </div>
+        <div class="form-group">
+          <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+            <input type="checkbox" id="invite-is-admin" style="accent-color: var(--accent-primary);">
+            <span>Grant Administrator Privileges</span>
+          </label>
         </div>
         <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 2rem;">
           <button type="button" class="btn btn-secondary" onclick="closeModal('invite-user-modal')">Cancel</button>
@@ -661,20 +712,20 @@
         <div class="form-group" style="margin-bottom: 1.5rem;">
           <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
             <input type="checkbox" id="upload-prod" style="accent-color: var(--accent-primary);">
-            <span>Mark as Production Task (`prod_task`)</span>
+            <span>Mark as Production Task (<code>prod_task</code>)</span>
           </label>
         </div>
-        <div class="upload-box" onclick="document.getElementById('sbom-file-input').click()">
+        <div id="upload-dropzone" class="upload-box" onclick="document.getElementById('sbom-file-input').click()">
           <div class="upload-icon">
             <svg style="width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.5;"
               viewBox="0 0 24 24">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />
             </svg>
           </div>
-          <p style="font-weight: 500; margin-bottom: 0.25rem;">Click to browse or drop CycloneDX JSON file</p>
+          <p style="font-weight: 500; margin-bottom: 0.25rem;">Click to browse or drop CycloneDX / SPDX JSON file</p>
           <p id="file-name-display" style="font-size: 0.8rem; color: var(--text-muted);">Supports .json file up to 50MB
           </p>
-          <input type="file" id="sbom-file-input" accept=".json" style="display: none;"
+          <input type="file" id="sbom-file-input" accept=".json,application/json" style="display: none;"
             onchange="handleFileSelect(event)">
         </div>
         <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 2rem;">
@@ -682,6 +733,23 @@
           <button type="submit" class="btn btn-primary" id="upload-submit-btn">Upload & Scan</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Project Members Modal -->
+  <div id="members-modal" class="modal-overlay">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="members-modal-title">Project Members</h3>
+        <button class="close-btn" onclick="closeModal('members-modal')">&times;</button>
+      </div>
+      <form id="add-member-form" style="display: flex; gap: 0.5rem; margin-bottom: 1.5rem;">
+        <input type="email" id="member-email-input" class="form-input" placeholder="collaborator@example.com" required>
+        <button type="submit" class="btn btn-primary" style="white-space: nowrap;">Add Member</button>
+      </form>
+      <div id="members-list" class="table-container" style="margin-top: 0;">
+        <div class="empty-state" style="padding: 1.5rem;">Loading members...</div>
+      </div>
     </div>
   </div>
 
@@ -700,12 +768,33 @@
 
   <script>
     const API_BASE = '';
+    const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
     let state = {
       token: localStorage.getItem('froosh_token') || null,
       mustChangePassword: localStorage.getItem('froosh_must_change_password') === 'true',
+      isAdmin: localStorage.getItem('froosh_is_admin') === 'true',
       projects: [],
-      selectedFile: null
+      selectedFile: null,
+      health: null,
+      activeProjectId: null,
+      activeProjectName: '',
+      activeProjectIsOwner: false,
+      projectTasks: []
     };
+
+    function handleAuthFailure(res, errText) {
+      if (res.status === 401) {
+        logout();
+        return true;
+      }
+      if (res.status === 403 && errText && errText.toLowerCase().includes('password change required')) {
+        state.mustChangePassword = true;
+        localStorage.setItem('froosh_must_change_password', 'true');
+        init();
+        return true;
+      }
+      return false;
+    }
 
     function init() {
       renderHeaderActions();
@@ -757,8 +846,10 @@
       stopProjectEvents();
       localStorage.removeItem('froosh_token');
       localStorage.removeItem('froosh_must_change_password');
+      localStorage.removeItem('froosh_is_admin');
       state.token = null;
       state.mustChangePassword = false;
+      state.isAdmin = false;
       init();
     }
 
@@ -798,11 +889,11 @@
           <form onsubmit="handleChangePassword(event)">
             <div class="form-group">
               <label>New Password</label>
-              <input type="password" id="new-password" class="form-input" placeholder="At least 6 characters" minlength="6" required>
+              <input type="password" id="new-password" class="form-input" placeholder="At least 8 characters" minlength="8" required>
             </div>
             <div class="form-group">
               <label>Confirm New Password</label>
-              <input type="password" id="confirm-password" class="form-input" placeholder="Repeat new password" minlength="6" required>
+              <input type="password" id="confirm-password" class="form-input" placeholder="Repeat new password" minlength="8" required>
             </div>
             <button type="submit" id="change-pass-btn" class="btn btn-primary" style="width: 100%; margin-top: 1.5rem; justify-content: center;">
               Update Password & Continue
@@ -870,11 +961,17 @@
         const data = await res.json();
         state.token = data.token;
         state.mustChangePassword = !!data.must_change_password;
+        state.isAdmin = !!data.is_admin;
         localStorage.setItem('froosh_token', data.token);
         if (data.must_change_password) {
           localStorage.setItem('froosh_must_change_password', 'true');
         } else {
           localStorage.removeItem('froosh_must_change_password');
+        }
+        if (data.is_admin) {
+          localStorage.setItem('froosh_is_admin', 'true');
+        } else {
+          localStorage.removeItem('froosh_is_admin');
         }
         init();
       } catch (err) {
@@ -960,28 +1057,50 @@
 
     async function loadDashboard() {
       stopProjectEvents();
+      state.activeProjectId = null;
       const app = document.getElementById('app-content');
       app.innerHTML = `<div class="empty-state">Loading projects dashboard...</div>`;
 
       try {
-        const res = await fetch(`${API_BASE}/projects`, {
-          headers: { 'Authorization': `Bearer ${state.token}` }
-        });
+        const [projectsRes, healthRes] = await Promise.all([
+          fetch(`${API_BASE}/projects`, {
+            headers: { 'Authorization': `Bearer ${state.token}` }
+          }),
+          fetch(`${API_BASE}/health`).catch(() => null)
+        ]);
 
-        if (res.status === 401) {
-          logout();
-          return;
+        if (!projectsRes.ok) {
+          const errText = await projectsRes.text();
+          if (handleAuthFailure(projectsRes, errText)) return;
+          throw new Error(errText || 'Failed to load projects');
         }
 
-        state.projects = await res.json();
+        state.projects = await projectsRes.json();
+        if (healthRes && healthRes.ok) {
+          state.health = await healthRes.json();
+        } else {
+          state.health = { status: 'error', database: 'unknown', grype: false };
+        }
         renderDashboard();
       } catch (err) {
-        app.innerHTML = `<div class="empty-state">Failed to load projects: ${err.message}</div>`;
+        app.innerHTML = `<div class="empty-state">Failed to load projects: ${escapeHtml(err.message)}</div>`;
       }
     }
 
     function renderDashboard() {
       const app = document.getElementById('app-content');
+      const health = state.health || { status: 'ok', grype: false };
+      const apiPillClass = health.status === 'ok'
+        ? ''
+        : (health.status === 'degraded' ? 'status-pill-warn' : 'status-pill-error');
+      const apiPillLabel = health.status === 'ok'
+        ? 'API Online'
+        : (health.status === 'degraded' ? 'API Degraded' : 'API Offline');
+      const grypeActive = !!health.grype;
+      const grypeColor = grypeActive ? 'var(--success)' : 'var(--warning)';
+      const grypeBg = grypeActive ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)';
+      const grypeLabel = grypeActive ? 'Active' : 'Unavailable';
+
       app.innerHTML = `
         <div class="dashboard">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
@@ -993,8 +1112,8 @@
               </div>
               <div class="brand-text">froosh <span>sbom</span></div>
             </div>
-            <div class="status-pill">
-              <div class="status-dot"></div> API Online
+            <div class="status-pill ${apiPillClass}">
+              <div class="status-dot"></div> ${escapeHtml(apiPillLabel)}
             </div>
           </div>
           <div class="stats-grid">
@@ -1010,14 +1129,14 @@
               </div>
             </div>
             <div class="stat-card">
-              <div class="stat-icon" style="background: rgba(16, 185, 129, 0.15); color: var(--success);">
+              <div class="stat-icon" style="background: ${grypeBg}; color: ${grypeColor};">
                 <svg width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                   <path d="M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/>
                 </svg>
               </div>
               <div class="stat-info">
                 <h4>Grype Engine</h4>
-                <p style="font-size: 1.2rem; color: var(--success);">Active</p>
+                <p style="font-size: 1.2rem; color: ${grypeColor};">${escapeHtml(grypeLabel)}</p>
               </div>
             </div>
           </div>
@@ -1026,10 +1145,12 @@
             <div class="section-header">
               <h3 class="section-title">Projects Overview</h3>
               <div style="display: flex; gap: 0.5rem;">
-                <button class="btn btn-secondary" onclick="openModal('invite-user-modal')">
-                  + Invite User
-                </button>
-                <button class="btn btn-primary" onclick="openModal('project-modal')">
+                ${state.isAdmin ? `
+                  <button class="btn btn-secondary" data-action="open-modal" data-modal-id="invite-user-modal">
+                    + Invite User
+                  </button>
+                ` : ''}
+                <button class="btn btn-primary" data-action="open-modal" data-modal-id="project-modal">
                   + New Project
                 </button>
               </div>
@@ -1052,10 +1173,17 @@
                     </div>
                     <div class="project-footer">
                       <div style="display: flex; gap: 0.5rem; width: 100%;">
-                        <button class="btn btn-secondary" style="flex: 1; justify-content: center;" onclick="openUploadModal('${p.id}', '${escapeHtml(p.name)}')">
+                        <button class="btn btn-secondary" style="flex: 1; justify-content: center;"
+                          data-action="upload-sbom"
+                          data-project-id="${escapeHtml(p.id)}"
+                          data-project-name="${escapeHtml(p.name)}">
                           Upload SBOM
                         </button>
-                        <button class="btn btn-primary" style="flex: 1; justify-content: center;" onclick="openProjectTasksPage('${p.id}', '${escapeHtml(p.name)}')">
+                        <button class="btn btn-primary" style="flex: 1; justify-content: center;"
+                          data-action="view-tasks"
+                          data-project-id="${escapeHtml(p.id)}"
+                          data-project-name="${escapeHtml(p.name)}"
+                          data-is-owner="${p.is_owner ? 'true' : 'false'}">
                           View Tasks
                         </button>
                       </div>
@@ -1069,24 +1197,31 @@
       `;
     }
 
-    async function openProjectTasksPage(projectId, projectName) {
+    async function openProjectTasksPage(projectId, projectName, isOwner) {
       state.activeProjectId = projectId;
       state.activeProjectName = projectName;
+      if (typeof isOwner === 'boolean') {
+        state.activeProjectIsOwner = isOwner;
+      }
       const app = document.getElementById('app-content');
       app.innerHTML = `<div class="empty-state">Loading project tasks...</div>`;
 
       try {
-        const res = await fetch(`${API_BASE}/projects/${projectId}/tasks`, {
+        const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/tasks`, {
           headers: { 'Authorization': `Bearer ${state.token}` }
         });
 
-        if (!res.ok) throw new Error('Failed to load project tasks');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to load project tasks');
+        }
 
         state.projectTasks = await res.json();
         renderProjectTasksPage();
         connectProjectEvents(projectId);
       } catch (err) {
-        app.innerHTML = `<div class="empty-state">Error: ${err.message}</div>`;
+        app.innerHTML = `<div class="empty-state">Error: ${escapeHtml(err.message)}</div>`;
       }
     }
 
@@ -1094,9 +1229,9 @@
       const app = document.getElementById('app-content');
       app.innerHTML = `
         <div class="dashboard">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem;">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem; flex-wrap: wrap; gap: 1rem;">
             <div style="display: flex; align-items: center; gap: 1rem;">
-              <button class="btn btn-secondary" onclick="loadDashboard()">
+              <button class="btn btn-secondary" data-action="back-dashboard">
                 &larr; Back to Projects
               </button>
               <div>
@@ -1107,12 +1242,24 @@
               </div>
             </div>
             <div style="display: flex; gap: 0.5rem;">
-              <button class="btn btn-primary" onclick="openUploadModal('${state.activeProjectId}', '${escapeHtml(state.activeProjectName)}')">
+              <button class="btn btn-secondary"
+                data-action="open-members"
+                data-project-id="${escapeHtml(state.activeProjectId)}">
+                Members
+              </button>
+              <button class="btn btn-primary"
+                data-action="upload-sbom"
+                data-project-id="${escapeHtml(state.activeProjectId)}"
+                data-project-name="${escapeHtml(state.activeProjectName)}">
                 + Upload SBOM
               </button>
-              <button class="btn btn-danger" onclick="deleteProject('${state.activeProjectId}')">
-                Delete Project
-              </button>
+              ${state.activeProjectIsOwner ? `
+                <button class="btn btn-danger"
+                  data-action="delete-project"
+                  data-project-id="${escapeHtml(state.activeProjectId)}">
+                  Delete Project
+                </button>
+              ` : ''}
             </div>
           </div>
 
@@ -1136,7 +1283,9 @@
                     </tr>
                   </thead>
                   <tbody>
-                    ${state.projectTasks.map(t => `
+                    ${state.projectTasks.map(t => {
+                      const canInspect = t.status === 'COMPLETED';
+                      return `
                       <tr>
                         <td>
                           <code style="font-size: 0.9rem; color: var(--accent-cyan);">${escapeHtml(t.id)}</code>
@@ -1152,12 +1301,16 @@
                           <span style="font-size: 0.85rem; color: var(--text-muted);">${escapeHtml(t.created_at || 'N/A')}</span>
                         </td>
                         <td>
-                          <button class="btn btn-secondary" style="padding: 0.35rem 0.75rem; font-size: 0.8rem;" onclick="openTaskModal('${t.id}')" ${t.status === 'FAILED' ? 'disabled style="opacity:0.5;cursor:not-allowed;"' : ''}>
+                          <button class="btn btn-secondary" style="padding: 0.35rem 0.75rem; font-size: 0.8rem;"
+                            data-action="inspect-task"
+                            data-task-id="${escapeHtml(t.id)}"
+                            ${canInspect ? '' : 'disabled'}>
                             Inspect Scan Results
                           </button>
                         </td>
                       </tr>
-                    `).join('')}
+                    `;
+                    }).join('')}
                   </tbody>
                 </table>
               </div>
@@ -1167,10 +1320,133 @@
       `;
     }
 
+    document.getElementById('app-content').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn || btn.disabled) return;
+      const action = btn.dataset.action;
+
+      if (action === 'open-modal') {
+        openModal(btn.dataset.modalId);
+      } else if (action === 'upload-sbom') {
+        openUploadModal(btn.dataset.projectId, btn.dataset.projectName);
+      } else if (action === 'view-tasks') {
+        openProjectTasksPage(btn.dataset.projectId, btn.dataset.projectName, btn.dataset.isOwner === 'true');
+      } else if (action === 'back-dashboard') {
+        loadDashboard();
+      } else if (action === 'open-members') {
+        openMembersModal(btn.dataset.projectId);
+      } else if (action === 'delete-project') {
+        deleteProject(btn.dataset.projectId);
+      } else if (action === 'inspect-task') {
+        openTaskModal(btn.dataset.taskId);
+      }
+    });
+
+    async function openMembersModal(projectId) {
+      openModal('members-modal');
+      document.getElementById('add-member-form').style.display = state.activeProjectIsOwner ? 'flex' : 'none';
+      await loadProjectMembers(projectId);
+    }
+
+    async function loadProjectMembers(projectId) {
+      const list = document.getElementById('members-list');
+      list.innerHTML = `<div class="empty-state" style="padding: 1.5rem;">Loading members...</div>`;
+
+      try {
+        const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(projectId)}/members`, {
+          headers: { 'Authorization': `Bearer ${state.token}` }
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to load members');
+        }
+        const members = await res.json();
+        if (members.length === 0) {
+          list.innerHTML = `<div class="empty-state" style="padding: 1.5rem;">No members found.</div>`;
+          return;
+        }
+        list.innerHTML = members.map(m => `
+          <div class="member-row">
+            <div>
+              <div style="font-weight: 500;">${escapeHtml(m.name)}</div>
+              <div style="font-size: 0.8rem; color: var(--text-muted);">${escapeHtml(m.email)}</div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 0.5rem;">
+              ${m.is_owner ? `<span class="badge badge-production">Owner</span>` : ''}
+              ${state.activeProjectIsOwner && !m.is_owner ? `
+                <button class="btn btn-danger" style="padding: 0.25rem 0.6rem; font-size: 0.75rem;"
+                  data-action="remove-member"
+                  data-member-email="${escapeHtml(m.email)}">
+                  Remove
+                </button>
+              ` : ''}
+            </div>
+          </div>
+        `).join('');
+      } catch (err) {
+        list.innerHTML = `<div class="empty-state" style="padding: 1.5rem;">Error: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    document.getElementById('add-member-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('member-email-input');
+      const email = input.value.trim();
+      if (!email || !state.activeProjectId) return;
+
+      try {
+        const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(state.activeProjectId)}/members`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${state.token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ email })
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to add member');
+        }
+        input.value = '';
+        await loadProjectMembers(state.activeProjectId);
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById('members-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-action="remove-member"]');
+      if (!btn || !state.activeProjectId) return;
+      const email = btn.dataset.memberEmail;
+      if (!confirm(`Remove ${email} from this project?`)) return;
+
+      try {
+        const res = await fetch(
+          `${API_BASE}/projects/${encodeURIComponent(state.activeProjectId)}/members/${encodeURIComponent(email)}`,
+          {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${state.token}` }
+          }
+        );
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to remove member');
+        }
+        await loadProjectMembers(state.activeProjectId);
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
     document.getElementById('invite-user-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const email = document.getElementById('invite-email').value;
+      const name = document.getElementById('invite-name').value.trim();
+      const email = document.getElementById('invite-email').value.trim();
       const password = document.getElementById('invite-password').value;
+      const is_admin = document.getElementById('invite-is-admin').checked;
 
       try {
         const res = await fetch(`${API_BASE}/users`, {
@@ -1179,11 +1455,14 @@
             'Authorization': `Bearer ${state.token}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ email, password })
+          body: JSON.stringify({ name: name || null, email, password, is_admin })
         });
 
-        if (res.status === 409) throw new Error('A user with this email address already exists.');
-        if (!res.ok) throw new Error('Failed to create user account.');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to create user account.');
+        }
 
         alert(`User account created successfully for ${email}!`);
         closeModal('invite-user-modal');
@@ -1208,7 +1487,11 @@
           body: JSON.stringify({ name, description })
         });
 
-        if (!res.ok) throw new Error('Failed to create project');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to create project');
+        }
 
         closeModal('project-modal');
         document.getElementById('create-project-form').reset();
@@ -1221,18 +1504,49 @@
     function openUploadModal(projectId, projectName) {
       document.getElementById('upload-project-id').value = projectId;
       document.getElementById('upload-project-name').value = projectName;
+      document.getElementById('upload-prod').checked = false;
+      document.getElementById('sbom-file-input').value = '';
       document.getElementById('file-name-display').innerText = 'Supports .json file up to 50MB';
       state.selectedFile = null;
       openModal('upload-modal');
     }
 
-    function handleFileSelect(e) {
-      const file = e.target.files[0];
-      if (file) {
-        state.selectedFile = file;
-        document.getElementById('file-name-display').innerText = `Selected: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+    function setSelectedFile(file) {
+      if (!file) return;
+      if (file.size > MAX_UPLOAD_BYTES) {
+        alert('File exceeds the 50 MB size limit.');
+        return;
       }
+      state.selectedFile = file;
+      const sizeKb = (file.size / 1024).toFixed(1);
+      document.getElementById('file-name-display').innerText = `Selected: ${file.name} (${sizeKb} KB)`;
     }
+
+    function handleFileSelect(e) {
+      setSelectedFile(e.target.files[0]);
+    }
+
+    const uploadDropzone = document.getElementById('upload-dropzone');
+    ['dragenter', 'dragover'].forEach(evtName => {
+      uploadDropzone.addEventListener(evtName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        uploadDropzone.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach(evtName => {
+      uploadDropzone.addEventListener(evtName, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        uploadDropzone.classList.remove('dragover');
+      });
+    });
+    uploadDropzone.addEventListener('drop', (e) => {
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+        setSelectedFile(files[0]);
+      }
+    });
 
     document.getElementById('upload-sbom-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1260,14 +1574,19 @@
           body: formData
         });
 
-        if (!res.ok) throw new Error('Failed to upload SBOM');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to upload SBOM');
+        }
 
         const taskId = res.headers.get('X-Froosh-Task-Id');
         alert(`SBOM Uploaded successfully! Task ID: ${taskId || 'Queued'}`);
         closeModal('upload-modal');
         document.getElementById('upload-sbom-form').reset();
+        state.selectedFile = null;
         if (state.activeProjectId === projectId) {
-          openProjectTasksPage(projectId, state.activeProjectName);
+          openProjectTasksPage(projectId, state.activeProjectName, state.activeProjectIsOwner);
         }
       } catch (err) {
         alert(err.message);
@@ -1277,18 +1596,6 @@
       }
     });
 
-    async function viewTaskPrompt(projectId) {
-      const taskId = prompt('Enter Task ID to view scan results (or leave blank to fetch latest):');
-      if (taskId === null) return;
-
-      if (!taskId.trim()) {
-        alert('Please specify a Task ID');
-        return;
-      }
-
-      openTaskModal(taskId.trim());
-    }
-
     async function openTaskModal(taskId) {
       openModal('task-modal');
       const content = document.getElementById('task-modal-content');
@@ -1296,29 +1603,50 @@
       content.innerHTML = `<div class="empty-state">Fetching scan payload...</div>`;
 
       try {
-        const res = await fetch(`${API_BASE}/tasks/${taskId}`, {
+        const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(taskId)}`, {
           headers: { 'Authorization': `Bearer ${state.token}` }
         });
 
         if (res.status === 404) {
-          content.innerHTML = `<div class="empty-state">Task ${taskId} not found or still processing.</div>`;
+          content.innerHTML = `<div class="empty-state">Task ${escapeHtml(taskId)} not found or still processing.</div>`;
           return;
         }
 
-        if (!res.ok) throw new Error('Failed to load task');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to load task');
+        }
 
         const taskData = await res.json();
         renderTaskDetails(taskData);
       } catch (err) {
-        content.innerHTML = `<div class="empty-state">Error: ${err.message}</div>`;
+        content.innerHTML = `<div class="empty-state">Error: ${escapeHtml(err.message)}</div>`;
       }
     }
 
+    function sanitizeHttpUrl(candidate) {
+      if (typeof candidate !== 'string' || !candidate.trim()) return null;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return parsed.href;
+        }
+      } catch (_) {}
+      return null;
+    }
+
     function getVulnUrl(vuln, id) {
-      if (vuln.dataSource) return vuln.dataSource;
-      if (vuln.urls && vuln.urls.length > 0) return vuln.urls[0];
-      if (id.startsWith('CVE-')) return `https://nvd.nist.gov/vuln/detail/${id}`;
-      if (id.startsWith('GHSA-')) return `https://github.com/advisories/${id}`;
+      const fromDataSource = sanitizeHttpUrl(vuln.dataSource);
+      if (fromDataSource) return fromDataSource;
+      if (Array.isArray(vuln.urls)) {
+        for (const u of vuln.urls) {
+          const safe = sanitizeHttpUrl(u);
+          if (safe) return safe;
+        }
+      }
+      if (id.startsWith('CVE-')) return `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(id)}`;
+      if (id.startsWith('GHSA-')) return `https://github.com/advisories/${encodeURIComponent(id)}`;
       return null;
     }
 
@@ -1381,7 +1709,8 @@
                 </thead>
                 <tbody>
                   ${items.map(item => {
-          const sev = (item.severity || 'Unknown').toLowerCase();
+          const rawSev = (item.severity || 'unknown').toLowerCase();
+          const sevClass = ['critical', 'high', 'medium', 'low'].includes(rawSev) ? rawSev : 'info';
           return `
                       <tr>
                         <td>
@@ -1394,7 +1723,7 @@
                             </a>
                           ` : `<code style="color: var(--accent-cyan);">${escapeHtml(item.id)}</code>`}
                         </td>
-                        <td><span class="badge badge-${sev}">${escapeHtml(item.severity.toUpperCase())}</span></td>
+                        <td><span class="badge badge-${sevClass}">${escapeHtml(item.severity.toUpperCase())}</span></td>
                         <td><strong>${escapeHtml(item.name)}</strong></td>
                         <td><code>${escapeHtml(item.version)}</code></td>
                       </tr>
@@ -1416,12 +1745,16 @@
       if (!confirm('Are you sure you want to delete this project and all associated tasks?')) return;
 
       try {
-        const res = await fetch(`${API_BASE}/projects/${id}`, {
+        const res = await fetch(`${API_BASE}/projects/${encodeURIComponent(id)}`, {
           method: 'DELETE',
           headers: { 'Authorization': `Bearer ${state.token}` }
         });
 
-        if (!res.ok) throw new Error('Failed to delete project');
+        if (!res.ok) {
+          const errText = await res.text();
+          if (handleAuthFailure(res, errText)) return;
+          throw new Error(errText || 'Failed to delete project');
+        }
         loadDashboard();
       } catch (err) {
         alert(err.message);
@@ -1437,7 +1770,12 @@
     }
 
     function escapeHtml(str) {
-      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // Initialize on page load

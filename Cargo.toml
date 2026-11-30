@@ -9,7 +9,7 @@ edition = "2021"
 tokio = { version = "1.43.0", features = ["full"] }
 axum = { version = "0.8.1", features = ["multipart"] }
 flume = { version = "0.11.1", features = ["async"] }
-libsql = { version = "0.6.0", features = [ ] }
+libsql = { version = "0.6.0", features = [] }
 clap = { version = "4.5.31", features = ["derive"] }
 serde = { version = "1.0.219", features = ["derive"] }
 nanoid = "0.4.0"
@@ -17,5 +17,10 @@ argon2 = "0.5.3"
 jsonwebtoken = "9.3"
 serde_json = "1.0"
 tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1.41"
+
+[dev-dependencies]
+tower = { version = "0.5.2", features = ["util"] }
+http-body-util = "0.1.2"
 
 

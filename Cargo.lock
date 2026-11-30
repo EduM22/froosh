@@ -623,6 +623,7 @@ dependencies = [
  "axum 0.8.1",
  "clap",
  "flume",
+ "http-body-util",
  "jsonwebtoken",
  "libsql",
  "nanoid",
@@ -630,6 +631,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tower 0.5.2",
+ "tracing",
 ]
 
 [[package]]

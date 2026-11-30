@@ -1,18 +1,25 @@
 FROM rust:alpine3.21 AS builder
-RUN apk --no-cache add curl musl-dev cmake && curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s
+RUN apk --no-cache add curl musl-dev cmake && \
+    curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
 WORKDIR /home/froosh/
-COPY Cargo.* ./
-COPY /src ./src
-RUN cargo fetch && cargo build --release
-
-FROM node:23.10-slim AS node
-WORKDIR /src
-COPY /dash .
-RUN npm install && npm run build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY static ./static
+RUN cargo build --release --locked
 
 FROM alpine:3.21.3 AS runtime
-COPY --from=builder /bin/grype /bin/grype
+RUN apk --no-cache add ca-certificates && \
+    addgroup -S froosh && \
+    adduser -S -G froosh -h /var/lib/froosh froosh && \
+    mkdir -p /var/lib/froosh/sboms && \
+    chown -R froosh:froosh /var/lib/froosh
+
+COPY --from=builder /usr/local/bin/grype /usr/local/bin/grype
 COPY --from=builder /home/froosh/target/release/froosh /usr/local/bin/froosh
-COPY --from=node /src/dist /usr/local/froosh/dash
+
+USER froosh
+WORKDIR /var/lib/froosh
+VOLUME ["/var/lib/froosh"]
 EXPOSE 3000
-ENTRYPOINT [ "/usr/local/bin/froosh", "run", "-p", "3000", "-g" ]
+
+ENTRYPOINT ["/usr/local/bin/froosh", "run", "-p", "3000", "-g", "--db-path", "/var/lib/froosh/froosh.db", "--save-location", "/var/lib/froosh/sboms"]
